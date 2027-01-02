@@ -7049,7 +7049,8 @@ impl MobViews {
     // Skips the idle entities at the head of the owner `k`'s queue, with the list its turns are given,
     // made here where it has none. While the level's draws are taped, or a mob of its is partway
     // through its turn, it keeps none, and a turn on the tick thread reads the players afresh; and one
-    // with nothing to tick before `before` needs none, unless a player left or came.
+    // with nothing due before `before` skips building a follower list (still clearing stale near-player
+    // caches when `same_players` holds).
     fn skip_idle(mut self, k: usize, before: u64, es: mut LevelEntities, level: Level, taping: bool) {
         if taping or es.list.yielded_id() != none or es.list.resuming_id() != none {
             self.set_owner_players(k, none)
@@ -7057,8 +7058,10 @@ impl MobViews {
         }
         var list = self.players_of(k)
         if list == none {
-            if self.same_players and not es.list.due_before(k, before) {
-                es.list.new_owner_players(k, false)
+            if not es.list.due_before(k, before) {
+                if self.same_players {
+                    es.list.new_owner_players(k, false)
+                }
                 return
             }
             if let all = self.all_players {
@@ -68686,6 +68689,21 @@ impl Network {
             return
         }
         let dispatch = self.tick_rate.runs and self.crash_test_entity == none
+        if dispatch and not self.any_due(d, before) {
+            var idle_now = false
+            if let eb = self.entities[d] {
+                if let es = eb.value {
+                    idle_now = not es.list.has_compact_before(before) and not es.list.has_any_yielded() and es.list.resuming_id() == none and not es.list.has_pending_rider()
+                }
+            }
+            if idle_now {
+                if before == u64.MAX {
+                    self.renavigate(d)
+                    self.levels[d].sent.clear()
+                }
+                return
+            }
+        }
         if dispatch {
             if let cx_eb_41939 = mut self.entities[d] {
                 if let es = mut cx_eb_41939.value {
@@ -68731,7 +68749,16 @@ impl Network {
                 es.list.freeze_mob_turns(before, self.levels[d])
             }
         }
+        var cached_head = List<u8>()
+        for _ in 0..size {
+            cached_head.push(255u8)
+        }
         loop {
+            if self.fresh_player_lists {
+                for j in 0..size {
+                    cached_head[j] = 255u8
+                }
+            }
             self.read_players(d, before, f, taping, mut views)
             var ready = List<usize>()
             var coordinator: usize? = none
@@ -68742,9 +68769,15 @@ impl Network {
                     es.list.frozen = false
                     es.list.crash_test = none
                     for k in 0..size {
-                        es.list.begin_owner(k)
-                        views.skip_idle(k, before, mut es, self.levels[d], taping)
-                        let (head_kind, _) = es.list.inspect_head(before, self.levels[d], self.items!, physics, paths)
+                        var head_kind = cached_head[k]
+                        if head_kind == 255u8 {
+                            es.list.begin_owner(k)
+                            views.skip_idle(k, before, mut es, self.levels[d], taping)
+                            let (hk, _) = es.list.inspect_head(before, self.levels[d], self.items!, physics, paths)
+                            head_kind = hk
+                            es.list.end_owner()
+                            cached_head[k] = head_kind
+                        }
                         if head_kind != 0u8 {
                             active_owners += 1
                             only_k = k
@@ -68754,46 +68787,87 @@ impl Network {
                                 coordinator = some(k)
                             }
                         }
-                        es.list.end_owner()
                     }
                 }
             }
             if active_owners == 0 {
                 break
             } else if active_owners == 1 {
-                if self.run_owner_as(WORK_ALONE, d, before, only_k, false, views.players_of(only_k)) {
+                let edits_before = self.levels[d].block_edit_count()
+                let sent_before = self.levels[d].sent.total()
+                let listen_rev_before = self.levels[d].listening_rev
+                let block_before = self.has_global_head_block(d)
+                let dirty = self.run_owner_as(WORK_ALONE, d, before, only_k, false, views.players_of(only_k))
+                if dirty {
                     views.clear_players()
                 }
                 if coordinator == none {
                     break
                 }
+                if dirty or self.tick_global_changed(d, edits_before, sent_before, listen_rev_before, block_before) {
+                    for j in 0..size {
+                        cached_head[j] = 255u8
+                    }
+                } else {
+                    cached_head[only_k] = 255u8
+                }
             } else if let k = coordinator {
-                loop {
-                    let edits_before = self.levels[d].block_edit_count()
-                    let sent_before = self.levels[d].sent.total()
-                    let listen_rev_before = self.levels[d].listening_rev
-                    if self.run_owner_as(WORK_TICK_THREAD, d, before, k, true, views.players_of(k)) {
+                var is_sealed = false
+                if let cx_eb_s = self.entities[d] {
+                    if let es_s = cx_eb_s.value {
+                        is_sealed = es_s.list.sealed_owner(k)
+                    }
+                }
+                if is_sealed and not self.fresh_player_lists {
+                    let (dirty, global_dirty, next_kind) = self.run_sealed_coordinator_as(d, before, k, f, taping, physics, paths, views.players_of(k))
+                    if dirty {
                         views.clear_players()
-                        break
                     }
-                    if self.levels[d].block_edit_count() != edits_before or self.levels[d].sent.total() != sent_before or self.levels[d].listening_rev != listen_rev_before or not self.levels[d].queue.is_empty() or not self.levels[d].entity_hearings.is_empty() or self.levels[d].has_events() {
-                        break
+                    if global_dirty {
+                        for j in 0..size {
+                            cached_head[j] = 255u8
+                        }
+                    } else {
+                        cached_head[k] = next_kind
                     }
-                    self.read_players(d, before, f, taping, mut views)
-                    var keep_draining = false
-                    if let cx_eb_drain = mut self.entities[d] {
-                        if let es = mut cx_eb_drain.value {
-                            if es.list.sealed_owner(k) {
-                                es.list.begin_owner(k)
-                                views.skip_idle(k, before, mut es, self.levels[d], taping)
-                                let (next_kind, _) = es.list.inspect_head(before, self.levels[d], self.items!, physics, paths)
-                                keep_draining = next_kind == 2u8
-                                es.list.end_owner()
+                } else {
+                    loop {
+                        let edits_before = self.levels[d].block_edit_count()
+                        let sent_before = self.levels[d].sent.total()
+                        let listen_rev_before = self.levels[d].listening_rev
+                        let block_before = self.has_global_head_block(d)
+                        if self.run_owner_as(WORK_TICK_THREAD, d, before, k, true, views.players_of(k)) {
+                            views.clear_players()
+                            for j in 0..size {
+                                cached_head[j] = 255u8
+                            }
+                            break
+                        }
+                        if self.tick_global_changed(d, edits_before, sent_before, listen_rev_before, block_before) {
+                            for j in 0..size {
+                                cached_head[j] = 255u8
+                            }
+                            break
+                        }
+                        self.read_players(d, before, f, taping, mut views)
+                        var keep_draining = false
+                        var next_k = 255u8
+                        if let cx_eb_drain = mut self.entities[d] {
+                            if let es = mut cx_eb_drain.value {
+                                if es.list.sealed_owner(k) and not self.fresh_player_lists {
+                                    es.list.begin_owner(k)
+                                    views.skip_idle(k, before, mut es, self.levels[d], taping)
+                                    let (next_kind, _) = es.list.inspect_head(before, self.levels[d], self.items!, physics, paths)
+                                    next_k = next_kind
+                                    keep_draining = next_kind == 2u8
+                                    es.list.end_owner()
+                                }
                             }
                         }
-                    }
-                    if not keep_draining {
-                        break
+                        cached_head[k] = next_k
+                        if not keep_draining {
+                            break
+                        }
                     }
                 }
             } else if ready.len() > 1 {
@@ -68801,10 +68875,26 @@ impl Network {
                     views.terrain = self.levels[d].take_spawn_terrain()
                     return_spawn_terrain = views.terrain != none
                 }
+                let edits_before = self.levels[d].block_edit_count()
+                let sent_before = self.levels[d].sent.total()
+                let listen_rev_before = self.levels[d].listening_rev
+                let block_before = self.has_global_head_block(d)
+                let renav_before = views.renav_sent
                 self.run_mob_turns(d, before, ready, f, mut views)
+                var any_dirty = false
                 for k in ready {
                     if self.run_owner_as(WORK_AFTER, d, before, k, true, views.players_of(k)) {
                         views.clear_players()
+                        any_dirty = true
+                    }
+                }
+                if any_dirty or views.renav_sent != renav_before or self.tick_global_changed(d, edits_before, sent_before, listen_rev_before, block_before) {
+                    for j in 0..size {
+                        cached_head[j] = 255u8
+                    }
+                } else {
+                    for k in ready {
+                        cached_head[k] = 255u8
                     }
                 }
             } else {
@@ -68880,6 +68970,153 @@ impl Network {
     // The ID of the region in the owner slot `k` of the level `d`.
     fn region_at(self, d: usize, k: usize) -> u32 {
         return self.entities[d]!.value!.regions!.value.ids[k]
+    }
+
+    fn has_global_head_block(self, d: usize) -> bool {
+        if let eb = self.entities[d] {
+            if let es = eb.value {
+                return es.list.has_global_head_block()
+            }
+        }
+        return false
+    }
+
+    // Whether a turn may have changed state visible to other owners' cached `head_kind` / `skip_idle`.
+    fn tick_global_changed(self, d: usize, edits_before: u64, sent_before: u64, listen_rev_before: u64, block_before: bool) -> bool {
+        if block_before or self.fresh_player_lists or self.levels[d].block_edit_count() != edits_before or self.levels[d].sent.total() != sent_before or self.levels[d].listening_rev != listen_rev_before or not self.levels[d].queue.is_empty() or not self.levels[d].entity_hearings.is_empty() or self.levels[d].has_events() {
+            return true
+        }
+        return self.has_global_head_block(d)
+    }
+
+    // Drains consecutive sealed coordinator-only entities (`head_kind == 2u8`) of owner `k`
+    // inside a single random-stream lend and `begin_owner`/`end_owner` borrow.
+    // Returns `(players_dirty, global_dirty, next_head_kind)` (`255u8` when unknown).
+    fn run_sealed_coordinator_as(mut self, d: usize, before: u64, k: usize, f: Facts, taping: bool, physics: bool, paths: bool, cached_players: Shared<List<Follower>>?) -> (bool, bool, u8) {
+        if not self.weather_loan_audit or not self.profiler.active {
+            return self.run_sealed_coordinator(d, before, k, f, taping, physics, paths, cached_players)
+        }
+        let from = unsafe { ThreadClock.now() }
+        let res = self.run_sealed_coordinator(d, before, k, f, taping, physics, paths, cached_players)
+        let took = unsafe { ThreadClock.now() }.nanos_since(from)
+        self.region_audit.note(WORK_TICK_THREAD, self.region_at(d, k), took)
+        return res
+    }
+
+    fn run_sealed_coordinator(mut self, d: usize, before: u64, k: usize, f: Facts, taping: bool, physics: bool, paths: bool, cached_players: Shared<List<Follower>>?) -> (bool, bool, u8) {
+        var base = self.levels[d].lend_random()
+        if let cx_eb_s1 = mut self.entities[d] {
+            if let es = mut cx_eb_s1.value {
+                es.list.begin_owner(k)
+                if let regions = mut es.regions {
+                    self.levels[d].give_back_random(regions.value.lend_random(k, base))
+                }
+            }
+        }
+        var players_dirty = false
+        var global_dirty = false
+        var next_k = 255u8
+        var any_work = false
+        if let cx_eb_s2 = self.entities[d] {
+            let es_ref = cx_eb_s2.value else panic("empty es")
+            any_work = es_ref.list.has_work_before(before)
+        }
+        if not any_work {
+            next_k = 0u8
+            if before == u64.MAX {
+                self.renavigate(d)
+                self.levels[d].sent.clear()
+                global_dirty = true
+            }
+        } else {
+            var region_players = if let kept = cached_players { kept.copy() } else { Shared(self.owner_followers(d, f, k)) }
+            var es_bx = self.take_entities_box(d)
+            if let es = mut es_bx.value {
+                if es.list.has_compact_falling() {
+                    self.materialize_compact_falling(d, mut es)
+                }
+                es.list.share_players_now(region_players)
+                self.see_who_left(d, f, mut es.list)
+                es.list.frozen = not self.tick_rate.runs
+                es.list.crash_test = self.crash_test_entity.copy()
+            }
+            self.put_entities_box(d, es_bx)
+            var pushed = List<i32>()
+            loop {
+                let edits_before = self.levels[d].block_edit_count()
+                let sent_before = self.levels[d].sent.total()
+                let listen_rev_before = self.levels[d].listening_rev
+                let block_before = self.has_global_head_block(d)
+                var enchanted: Enchanted? = none
+                var finished_all = false
+                loop {
+                    let end = self.owner_turns(d, before, f, region_players.value, true, enchanted, mut players_dirty, mut pushed)
+                    match end {
+                        OwnerTurns.AllDone => {
+                            finished_all = true
+                            break
+                        },
+                        OwnerTurns.OneDone => break,
+                        OwnerTurns.Changed => enchanted = none,
+                        OwnerTurns.Before(e) => enchanted = some(e),
+                    }
+                    _ = self.only_rode.take()
+                    let hurt = self.owner_followers(d, f, k)
+                    var again_bx = self.take_entities_box(d)
+                    if let again = mut again_bx.value {
+                        if again.list.has_compact_falling() {
+                            self.materialize_compact_falling(d, mut again)
+                        }
+                        let given = Shared(hurt)
+                        again.list.share_players_now(given)
+                        region_players = given
+                        self.see_who_left(d, f, mut again.list)
+                    }
+                    self.put_entities_box(d, again_bx)
+                    if enchanted == none and not self.more_of_turn(d, f) {
+                        break
+                    }
+                }
+                if finished_all {
+                    if players_dirty or self.tick_global_changed(d, edits_before, sent_before, listen_rev_before, block_before) {
+                        global_dirty = true
+                    }
+                    self.levels[d].sent.clear()
+                    next_k = 0u8
+                    break
+                }
+                if players_dirty or taping or self.tick_global_changed(d, edits_before, sent_before, listen_rev_before, block_before) {
+                    global_dirty = true
+                    break
+                }
+                var keep_draining = false
+                if let cx_eb_next = mut self.entities[d] {
+                    if let es = mut cx_eb_next.value {
+                        if es.list.sealed_owner(k) {
+                            es.list.skip_idle_before(before, self.levels[d], region_players.value)
+                            let (hk, _) = es.list.inspect_head(before, self.levels[d], self.items!, physics, paths)
+                            next_k = hk
+                            keep_draining = hk == 2u8
+                        }
+                    }
+                }
+                if not keep_draining {
+                    break
+                }
+            }
+        }
+        var used = self.levels[d].lend_random()
+        base.collect_lines(mut used)
+        self.levels[d].give_back_random(base)
+        if let cx_eb_s3 = mut self.entities[d] {
+            if let es = mut cx_eb_s3.value {
+                es.list.end_owner()
+                if let regions = mut es.regions {
+                    regions.value.return_random(k, used)
+                }
+            }
+        }
+        return (players_dirty, global_dirty, next_k)
     }
 
     // `run_owner`, noted for the audit as `kind` of the region's work (CAL-1605).

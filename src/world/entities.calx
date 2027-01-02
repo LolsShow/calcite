@@ -777,6 +777,7 @@ struct EntityStore {
     dirty: List<usize> = List<usize>()
     turns: List<usize> = List<usize>()
     cursor: usize = 0
+    frozen_cursor: usize = 0
     mail: List<(EntityMail, usize?)> = List<(EntityMail, usize?)>()
     worker: bool = false
     yielded: Box<MobEffect>? = none
@@ -3853,33 +3854,62 @@ impl Entities {
         }
         var jobs = List<MobCopy>()
         for k in 0..self.width {
-            var place = self.stores[k].cursor
+            var place = self.stores[k].frozen_cursor
+            if self.stores[k].cursor > place {
+                place = self.stores[k].cursor
+            }
             while place < self.stores[k].turns.len() {
                 let slot = self.stores[k].turns[place]
-                place += 1
-                let id = self.tick_list[slot] else continue
-                let i = self.at.get(id) else continue
+                let id = match self.tick_list[slot] {
+                    some(v) => v,
+                    none => {
+                        place += 1
+                        continue
+                    },
+                }
+                let i = match self.at.get(id) {
+                    some(v) => v,
+                    none => {
+                        place += 1
+                        continue
+                    },
+                }
                 let owner = self.home[i]
                 let off = self.offset[i]
-                let entered = self.entered_at(owner, off) else continue
+                let entered = match self.entered_at(owner, off) {
+                    some(v) => v,
+                    none => {
+                        place += 1
+                        continue
+                    },
+                }
                 if entered >= before {
                     break
                 }
+                place += 1
                 if not self.copies_ahead(owner, off, id, blocks) {
                     continue
                 }
                 let row = self.stores[owner].rows[off].take() else continue
                 jobs.push(MobCopy { owner: owner, off: off, live: some(row) })
             }
+            self.stores[k].frozen_cursor = place
         }
         if jobs.is_empty() {
             return
         }
-        parallel for job in mut jobs {
-            let row = job.live.take() ?? panic("lent row missing")
+        if jobs.len() == 1 {
+            let row = jobs[0].live.take() ?? panic("lent row missing")
             let (live, frozen) = freeze_entity_row(row)
-            job.live = some(live)
-            job.frozen = some(frozen)
+            jobs[0].live = some(live)
+            jobs[0].frozen = some(frozen)
+        } else {
+            parallel for job in mut jobs {
+                let row = job.live.take() ?? panic("lent row missing")
+                let (live, frozen) = freeze_entity_row(row)
+                job.live = some(live)
+                job.frozen = some(frozen)
+            }
         }
         for job in mut jobs {
             self.stores[job.owner].rows[job.off] = job.live.take()
@@ -5630,6 +5660,15 @@ impl Entities {
         return some(id)
     }
 
+    pub fn has_any_yielded(self) -> bool {
+        for store in self.stores {
+            if store.yielded != none {
+                return true
+            }
+        }
+        return false
+    }
+
     fn yield_turn(mut self, i: usize, pause: own MobPause, sounds: List<EntitySound>) {
         self.stores[self.home[i]].yielded = some(Box(MobEffect { at: i, pause: some(pause), sounds: sounds.copy(), shown: self.shown.copy(), after: self.shown_after.copy(), ticking: self.ticking }))
     }
@@ -5709,8 +5748,20 @@ impl Entities {
             for _ in prefixes {
                 timings.push(List<(i32, u64)>())
             }
-            parallel for k in 0usize..prefixes.len() {
-                timings[k] = self.stores[k].tick_props(prefixes[k], profile)
+            var non_empty: usize = 0
+            var single_k: usize = 0
+            for k in 0..prefixes.len() {
+                if not prefixes[k].is_empty() {
+                    non_empty += 1
+                    single_k = k
+                }
+            }
+            if non_empty == 1 {
+                timings[single_k] = self.stores[single_k].tick_props(prefixes[single_k], profile)
+            } else {
+                parallel for k in 0usize..prefixes.len() {
+                    timings[k] = self.stores[k].tick_props(prefixes[k], profile)
+                }
             }
             for samples in timings {
                 for (id, ns) in samples {
@@ -14185,6 +14236,12 @@ impl Entities {
         return self.left_by_ticks() or not self.riding_players.is_empty()
     }
 
+    /// Whether shared per-level state (`tnt_limit`, `unseated`, post-tick callbacks, pending riders,
+    /// or continuing turns) can change another owner's `inspect_head` / `skip_idle` result.
+    pub fn has_global_head_block(self) -> bool {
+        return self.tnt_limit != none or not self.unseated.is_empty() or self.has_post_tick_work() or self.has_pending_rider() or self.continuing()
+    }
+
     // `has_post_tick_work`, but for what players ride, whose effects they're told of.
     fn left_by_ticks(self) -> bool {
         return not self.gone.is_empty() or not self.shown.is_empty() or self.player_ride != none or not self.poi_asks.is_empty() or not self.pearl_tickets.is_empty() or not self.job_type_asks.is_empty() or not self.said.is_empty() or not self.synced.is_empty() or not self.knots_away.is_empty() or not self.unscored.is_empty() or self.push_after != none or not self.player_pushes.is_empty() or not self.thrown_picked.is_empty() or not self.players_off.is_empty() or self.has_put_lists()
@@ -21506,6 +21563,7 @@ impl Entities {
                 let n = self.stores[k].rows.len()
                 self.stores[k].cut_len = n
                 self.stores[k].dirty.clear()
+                self.stores[k].frozen_cursor = 0
                 while self.stores[self.width + k].rows.len() < n {
                     self.stores[self.width + k].rows.push(none)
                 }
@@ -38340,6 +38398,7 @@ impl Entities {
                 self.stores[k].cut_len = 0
                 self.stores[k].turns.clear()
                 self.stores[k].cursor = 0
+                self.stores[k].frozen_cursor = 0
                 let live_len = self.stores[k].rows.len()
                 if self.stores[self.width + k].rows.len() > live_len {
                     self.stores[self.width + k].rows.truncate(live_len)
