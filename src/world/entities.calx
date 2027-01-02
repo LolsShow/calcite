@@ -35,8 +35,13 @@ import world.change_log.{CHANGE_ENTITY_GONE, CHANGE_ITEM_GONE, CHANGE_ITEM_JOINE
 import world.world_causes.{CAUSE_DESPAWN, CAUSE_HOPPER, CAUSE_MOB, CAUSE_OTHER, CAUSE_PORTAL}
 import resources.identifier.{Identifier}
 import random.legacy.{LegacyRandom}
+import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
+import registry.registry.{Registry}
+import world.chunk.{BlockStates}
+import world.blocks.{STATE_COUNT, first_states}
+import world.variants.{MobFacts}
 import world.analog_output.{slots_signal}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_name_str, slot_names}
@@ -93,7 +98,7 @@ import world.custom_entity.{CustomEntity, CustomFacts, CustomSpawn}
 import world.entity_classes.{entity_class_place, entity_type_index, entity_type_number}
 import world.leash.{Held, Holding, Leash, lead_stack, leash_area}
 import world.goals.{PlayerOrder, GoalTable, KIN_CUBS, KIN_PARENT, KIN_PARTNER, Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
-import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways, inside_blocks}
+import world.inside.{Acted, GatewayExit, PortalProcess, Rain, box_clip, Gateways, inside_blocks}
 import world.item_binding.{bound}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
@@ -1180,6 +1185,33 @@ struct MobEffect {
     after: List<usize>
     ticking: (i32, i32?)?
 }
+
+/// One mob lent as part of a sealed owner's multi-mob wave batch.
+pub struct MobBatchItem {
+    pub id: i32
+    pub at: usize
+    pub cursor_before: usize
+    pub skipped_len_before: usize = 0usize
+    pub row: Box<Entity?>? = none
+    pub start_x: f64 = 0.0
+    pub start_y: f64 = 0.0
+    pub start_z: f64 = 0.0
+    pub key: i64 = 0
+    pub species: i32 = 0
+    pub done_plain: bool = false
+    pub no_loot_items: bool = true
+    pub sample: (i32, i32, i32)? = none
+    pub elapsed: u64 = 0
+}
+
+// Spatial isolation guards for sealed multi-mob batches so no mob in a batch can push or
+// observe another entity (or player) before its batch drains.
+const SEALED_BATCH_PAD: f64 = 3.0
+const SEALED_BATCH_PAD_Y: f64 = 2.0
+const SEALED_BATCH_SAFE_XZ: f64 = 1.5
+const SEALED_BATCH_SAFE_Y: f64 = 1.0
+const SEALED_BATCH_PAIR_XZ_SQ: f64 = 64.0
+const SEALED_BATCH_PAIR_Y: f64 = 6.0
 
 // A hurt as a criterion's damage predicate reads it (CAL-164, CAL-675).
 pub struct Hit {
@@ -5645,6 +5677,389 @@ impl Entities {
             effect.value.sample = some((info, elapsed))
         }
         self.stores[k].yielded = some(effect)
+    }
+
+    // Whether mob `a` (`id`, row `row_idx`) is self-contained and spatially isolated enough to run
+    // inside a sealed owner's sequential worker batch without altering RNG, entity reads, or pushes.
+    fn batch_mob_ok<B: EntityTicking, W: Wearing>(self, a: Mob, id: i32, blocks: B, items: W, physics: bool, paths: bool, players: List<Follower>, batch: List<MobBatchItem>) -> bool {
+        if a.living.body.removed or not a.living.alive() {
+            return false
+        }
+        if let w = self.watched_ticks {
+            if w.value.mobs.contains(a.living.kind) {
+                return false
+            }
+        }
+        if paths and blocks.serial_paths(a.living.kind) {
+            return false
+        }
+        if not self.may_lend(a, items) or (physics and blocks.serial_travel(a.living.kind)) {
+            return false
+        }
+        let sp = a.species
+        if sp == ENDER_DRAGON or sp == WITHER_BOSS or sp == HAPPY_GHAST or sp == PARROT or sp == FOX or sp == SULFUR_CUBE or sp == PANDA or sp == DOLPHIN or sp == IRON_GOLEM or sp == PIGLIN or sp == ILLUSIONER or llama_kind(sp) or nautilus_kind(sp) or raider_kind(sp) or a.raid != none or a.banner_item >= 0 {
+            return false
+        }
+        if a.has_brain() or a.goes_through_villages() or a.tamable() or a.orders_ask_owner() or a.wants_kin() {
+            return false
+        }
+        if self.any_boats or self.check_entities or a.living.body.vehicle != none or not a.living.body.passengers.is_empty() or a.vex_owner != none or a.ai_claimed or a.ai_wrapped or a.ai_orders != none {
+            return false
+        }
+        if a.leash != none or a.living.hurt_by_mob != none or a.living.hurt_by_player != none or a.last_hurt_mob != none or a.stab_due != none or (a.living.using_item() and a.living.use_kinetic != none) {
+            return false
+        }
+        if a.wants_prey() and (self.prey_early or not a.prey_may_wait() or a.goals_start_next() or a.target != none or a.owner_target != none or a.wololo != none or a.offered_to != none or a.ai_orders != none or a.has_pinned_prey() or a.ranged_target() != none or a.defended() != none) {
+            return false
+        }
+        if not a.living.shown.is_empty() or not a.told.is_empty() or self.has_listener(id) or self.may_enter_portal(id) {
+            return false
+        }
+        let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
+        if not blocks.ticks_entities(pos.x, pos.z) {
+            return false
+        }
+        if self.enchanted != none {
+            return false
+        }
+        let nearest = self.nearest_xyz_cached(a.living.body.x, a.living.body.y, a.living.body.z, players)
+        if a.check_despawn_readonly(self.peaceful, nearest) != 0 {
+            return false
+        }
+        let bb = a.living.body.bounding_box()
+        let inflated = Aabb {
+            min_x: bb.min_x - SEALED_BATCH_PAD,
+            min_y: bb.min_y - SEALED_BATCH_PAD_Y,
+            min_z: bb.min_z - SEALED_BATCH_PAD,
+            max_x: bb.max_x + SEALED_BATCH_PAD,
+            max_y: bb.max_y + SEALED_BATCH_PAD_Y,
+            max_z: bb.max_z + SEALED_BATCH_PAD,
+        }
+        if not self.fast_no_push_near(id, inflated) {
+            return false
+        }
+        for p in players {
+            if p.spectator {
+                continue
+            }
+            if let pb = p.bounds {
+                if pb.intersects(inflated.min_x, inflated.min_y, inflated.min_z, inflated.max_x, inflated.max_y, inflated.max_z) {
+                    return false
+                }
+            }
+        }
+        for prev in batch {
+            let dx = a.living.body.x - prev.start_x
+            let dz = a.living.body.z - prev.start_z
+            let dy = (a.living.body.y - prev.start_y).abs()
+            if dx * dx + dz * dz <= SEALED_BATCH_PAIR_XZ_SQ and dy <= SEALED_BATCH_PAIR_Y {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Attempts to lend up to `max_batch` consecutive isolated worker-eligible mobs from sealed
+    /// owner `k` into `batch`. Returns `false` (leaving `cursor` untouched) if the head mob is not
+    /// eligible for sealed batching so the caller falls back to `lend_turn`.
+    pub fn lend_sealed_batch<B: EntityTicking + MobLight, W: Wearing>(mut self, k: usize, ctx: mut Entities, batch: mut List<MobBatchItem>, max_batch: usize, before: u64, blocks: B, items: W, physics: bool, paths: bool, players: List<Follower>, profile: bool) -> bool {
+        if not self.sealed_owner(k) or self.tracing or self.telling_entity_targets or self.any_boats or self.check_entities or not self.unseated.is_empty() or self.has_post_tick_work() or self.has_pending_rider() or not self.entity_asks.is_empty() or self.has_any_yielded() {
+            return false
+        }
+        batch.clear()
+        self.begin_owner(k)
+        self.read_cut(k)
+        if players.len() > 12 {
+            self.ensure_near_players_cache(players)
+        }
+        let saved_cursor = self.cursor
+        while batch.len() < max_batch and self.cursor < self.end {
+            let cursor_before = self.cursor
+            while self.cursor < self.end and self.scheduled(self.cursor) == none {
+                self.cursor += 1
+            }
+            if self.cursor >= self.end {
+                break
+            }
+            let id = self.scheduled(self.cursor)!
+            let i = self.at[id]
+            var batchable = false
+            var sx = 0.0
+            var sy = 0.0
+            var sz = 0.0
+            var sp = 0
+            var no_loot_items = true
+            if let existing = self.stores[self.source(i)].rows[self.offset[i]] {
+                if entered_of(existing.value!) < before {
+                    if let Entity.Mob(__mb_b) = existing.value! {
+                        let m = __mb_b.value else panic("empty mob")
+                        if self.batch_mob_ok(m, id, blocks, items, physics, paths, players, batch) {
+                            batchable = true
+                            sx = m.living.body.x
+                            sy = m.living.body.y
+                            sz = m.living.body.z
+                            sp = m.species
+                            if m.picks_up_loot() and self.mob_griefing {
+                                let bb = m.living.body.bounding_box()
+                                let loot_box = Aabb {
+                                    min_x: bb.min_x - (SEALED_BATCH_PAD + 1.0),
+                                    min_y: bb.min_y - (SEALED_BATCH_PAD_Y + 1.0),
+                                    min_z: bb.min_z - (SEALED_BATCH_PAD + 1.0),
+                                    max_x: bb.max_x + (SEALED_BATCH_PAD + 1.0),
+                                    max_y: bb.max_y + (SEALED_BATCH_PAD_Y + 1.0),
+                                    max_z: bb.max_z + (SEALED_BATCH_PAD + 1.0),
+                                }
+                                no_loot_items = (not self.cut_active and self.item_ids.is_empty()) or self.find(loot_box, -1).is_empty()
+                            }
+                        }
+                    }
+                }
+            }
+            if not batchable {
+                break
+            }
+            // Capture profiling metadata BEFORE lend_live_row removes the live row.
+            let sample = if profile { self.type_and_chunk(id) } else { none }
+            let skipped_len_before = self.stores[k].skipped.len()
+            let copied = self.has_cut_copy(i)
+            let row = self.lend_live_row(i)!
+            if not copied and self.has_cut_copy(i) {
+                self.lend_copies += 1u64
+            }
+            batch.push(MobBatchItem {
+                id: id,
+                at: i,
+                cursor_before: cursor_before,
+                skipped_len_before: skipped_len_before,
+                row: some(row),
+                start_x: sx,
+                start_y: sy,
+                start_z: sz,
+                species: sp,
+                no_loot_items: no_loot_items,
+                sample: sample,
+            })
+            self.cursor += 1
+        }
+        if batch.is_empty() {
+            self.cursor = saved_cursor
+            self.close_cut()
+            self.end_owner()
+            return false
+        }
+        self.close_cut()
+        self.end_owner()
+        if ctx.home.is_empty() {
+            ctx.home.push(0)
+            ctx.offset.push(0)
+            ctx.stores[0].worker = true
+            ctx.running = some(0)
+        }
+        ctx.sensor_range = self.sensor_range
+        ctx.crossbow_sounds = self.crossbow_sounds
+        ctx.telling_entity_targets = self.telling_entity_targets
+        ctx.peaceful = self.peaceful
+        ctx.any_boats = self.any_boats
+        ctx.prey_early = self.prey_early
+        ctx.check_entities = self.check_entities
+        ctx.mob_griefing = self.mob_griefing
+        ctx.ominous_layers = self.ominous_layers
+        ctx.tnt_explodes = self.tnt_explodes
+        ctx.mob_drops = self.mob_drops
+        ctx.entity_drops = self.entity_drops
+        ctx.universal_anger = self.universal_anger
+        ctx.forgive_dead_players = self.forgive_dead_players
+        ctx.pvp = self.pvp
+        ctx.border = self.border
+        ctx.logical_top = self.logical_top
+        ctx.max_y = self.max_y
+        ctx.game_time = self.game_time
+        ctx.hard = self.hard
+        ctx.difficulty = self.difficulty
+        ctx.shown.clear()
+        ctx.shown_after.clear()
+        if not ctx.places.is_empty() {
+            ctx.places[0].near_players = none
+            ctx.places[0].player_idx_ready = false
+        }
+        ctx.shown_by.clear()
+        if ctx.sent_seen != self.sent_seen or ctx.path_epoch != self.path_epoch {
+            ctx.sent_seen = self.sent_seen
+            ctx.path_epoch = self.path_epoch
+            if ctx.path_types == none { ctx.path_types = some(PathTypeCache()) }
+            if let types = mut ctx.path_types { types.start_over() }
+        }
+        return true
+    }
+
+    /// Runs consecutive mobs in a sealed owner's worker batch, chaining `level_random`,
+    /// `path_types`, and `sensor_range` across clean `AfterRest` completions and stopping at the
+    /// first mob that needs the coordinator.
+    pub fn run_batch_turn<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, batch: mut List<MobBatchItem>, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, profile: bool) -> (usize, bool) {
+        var ran: usize = 0
+        var has_yield = false
+        for j in 0..batch.len() {
+            let t0: Instant? = if profile { some(unsafe { Instant.now() }) } else { none }
+            var row = batch[j].row.take()!
+            // Prepare inside the worker so unstarted rows remain completely untouched on rewind.
+            if let Entity.Mob(__mb_bp) = mut row.value {
+                let a = mut __mb_bp.value else panic("empty mob")
+                if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players, true, none) != none {
+                    panic("unready batched mob turn")
+                }
+            } else {
+                panic("not a mob turn")
+            }
+            self.stores[0].rows.push(some(row))
+            self.enter(0)
+            let taken = self.stores[0].rows[0].take()!
+            self.ticking = some((batch[j].id, none))
+            self.shown.clear()
+            self.shown_after.clear()
+            self.shown_by.clear()
+            var sounds = List<EntitySound>()
+            self.tick_mob_box(0, taken, MobStage.Prepared, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, none)
+            var out_row = self.stores[0].rows.pop()!
+            if self.framed {
+                pop_context()
+                self.framed = false
+            }
+            var clean = false
+            if let eff = self.stores[0].yielded {
+                if let MobPause.AfterRest((entered, bred, stopped)) = eff.value.pause {
+                    // Require zero sounds/events/shown/asks so cross-owner sound & RNG order stays exact.
+                    if not bred and not stopped and eff.value.sounds.is_empty() and eff.value.shown.is_empty() and self.shown.is_empty() and self.entity_asks.is_empty() {
+                        if let bx_check = out_row {
+                            if let Entity.Mob(__mb_bc) = bx_check.value {
+                                let a = __mb_bc.value else panic("empty mob")
+                                let dx = (a.living.body.x - batch[j].start_x).abs()
+                                let dz = (a.living.body.z - batch[j].start_z).abs()
+                                let dy = (a.living.body.y - batch[j].start_y).abs()
+                                let loot_ok = not entered or not a.picks_up_loot() or not a.mob_griefing or batch[j].no_loot_items
+                                if loot_ok and dx <= SEALED_BATCH_SAFE_XZ and dz <= SEALED_BATCH_SAFE_XZ and dy <= SEALED_BATCH_SAFE_Y and a.push_place == none and a.push_box == none and a.living.shown.is_empty() and a.told.is_empty() and a.banner_take < 0 and not a.living.body.removed and not a.living.body.moved_away and a.converted_living == none and not a.sneezed and a.alerted == none and not a.reset_others and a.shouts.is_empty() and a.notifies_holder == none and not a.turned_statue {
+                                    clean = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if clean {
+                _ = self.stores[0].yielded.take()!
+                var key: i64 = 0
+                if let bx_fin = mut out_row {
+                    if let Entity.Mob(__mb_bf) = mut bx_fin.value {
+                        let a = mut __mb_bf.value else panic("empty mob")
+                        if not a.living.body.others.is_empty() {
+                            a.living.body.others.clear()
+                        }
+                        a.tick_end(0)
+                        a.forget_kin()
+                        if not a.prey.is_empty() {
+                            a.prey.clear()
+                        }
+                        a.prey_waits = false
+                        if a.prey_first != none {
+                            a.prey_first = none
+                        }
+                        key = section_key(a.living.body.x, a.living.body.y, a.living.body.z)
+                    }
+                }
+                batch[j].key = key
+                batch[j].done_plain = true
+                batch[j].row = out_row
+                if let at = t0 {
+                    batch[j].elapsed = unsafe { Instant.now() }.nanos_since(at)
+                }
+                ran = j + 1
+                continue
+            }
+            batch[j].done_plain = false
+            batch[j].row = out_row
+            if let at = t0 {
+                batch[j].elapsed = unsafe { Instant.now() }.nanos_since(at)
+            }
+            ran = j + 1
+            has_yield = self.stores[0].yielded != none
+            break
+        }
+        return (ran, has_yield)
+    }
+
+    /// Publishes the completed prefix of a sealed owner's batch back into owner `k`, returns any
+    /// unstarted rows untouched (unwinding their `SkippedRow` accounting), and rewinds
+    /// `stores[k].cursor` if the batch stopped early.
+    pub fn publish_batch_turn(mut self, k: usize, ctx: mut Entities, batch: mut List<MobBatchItem>, ran: usize, has_yield: bool) {
+        self.sensor_range = ctx.sensor_range
+        if not ctx.plugin_targets.is_empty() {
+            self.plugin_targets.extend(ctx.plugin_targets)
+            ctx.plugin_targets.clear()
+        }
+        let prev_running = self.running
+        self.running = some(k)
+        for j in 0..ran {
+            let i = batch[j].at
+            let id = batch[j].id
+            let row = batch[j].row.take()!
+            if batch[j].species == CAT {
+                self.place_dirty = true
+            }
+            if batch[j].done_plain {
+                if i < self.hot.len() {
+                    if let ev_h = row.value {
+                        if let Entity.Mob(__mb_bh) = ev_h {
+                            let mh = __mb_bh.value else panic("empty mob")
+                            refresh_hot_mob(mut self.hot[i], mh, batch[j].key, not self.cut_active)
+                        }
+                    }
+                }
+                self.stores[k].rows[self.offset[i]] = some(row)
+                if not self.merge_boxes.is_empty() or not self.reads_hot(i) or not self.hot[i].valid or self.hot[i].entity_id != id or not self.hot[i].has_sec or self.hot[i].sec_key != batch[j].key {
+                    self.move_section(id, batch[j].key)
+                }
+            } else {
+                self.stores[k].rows[self.offset[i]] = some(row)
+                if has_yield {
+                    if let taken_eff = ctx.stores[0].yielded.take() {
+                        var effect = taken_eff
+                        effect.value.at = i
+                        if let info = batch[j].sample {
+                            effect.value.sample = some((info, batch[j].elapsed))
+                        }
+                        self.stores[k].yielded = some(effect)
+                    }
+                }
+            }
+        }
+        self.running = prev_running
+        var unwound_skips: u64 = 0u64
+        var j = batch.len()
+        while j > ran {
+            j -= 1
+            let i = batch[j].at
+            self.stores[k].rows[self.offset[i]] = some(batch[j].row.take()!)
+            while self.stores[k].skipped.len() > batch[j].skipped_len_before {
+                let seen = self.stores[k].skipped.pop()!
+                if seen.off < self.stores[k].skip_at.len() {
+                    self.stores[k].skip_at[seen.off] = 0usize
+                }
+                unwound_skips += 1u64
+            }
+        }
+        if unwound_skips > 0u64 {
+            self.skips = if self.skips >= unwound_skips { self.skips - unwound_skips } else { 0u64 }
+            var any_skipped = false
+            for store in self.stores {
+                if not store.skipped.is_empty() {
+                    any_skipped = true
+                    break
+                }
+            }
+            self.skipping = any_skipped
+        }
+        if ran < batch.len() {
+            self.stores[k].cursor = batch[ran].cursor_before
+        }
     }
 
     pub fn turn_sample(self) -> ((i32, i32, i32), u64)? {
@@ -44968,4 +45383,212 @@ fn a_holder_that_leaves_tells_what_changed_first() {
         let Tag.List(items) = left["Items"] else panic("no items")
         assert(notes[1].what == CHANGE_ENTITY_GONE and items.len() == 1)
     }
+}
+
+struct BatchTestWorld {
+    stone: u32
+}
+
+impl CollisionBlocks for BatchTestWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        _ = (x, z)
+        return some(if y <= 0 { self.stone } else { 0 })
+    }
+}
+
+impl EntityTicking for BatchTestWorld {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+}
+
+impl MobLight for BatchTestWorld {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 { _ = (x, y, z); return 0.0f32 }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return true }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? { _ = (x, y, z); return none }
+    fn bright_outside(self) -> bool { return false }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl NavLevel for BatchTestWorld {
+    fn level_time(self) -> i64 { return 0 }
+    fn top_y(self) -> i32 { return 319 }
+    fn sent_first(self) -> u64 { return 0 }
+    fn sent_total(self) -> u64 { return 0 }
+    fn sent_at(self, i: u64) -> SentBlock { return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 } }
+}
+
+impl Rain for BatchTestWorld {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl Warding for BatchTestWorld {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (false, List<String>())
+    }
+}
+
+impl Gateways for BatchTestWorld {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit { _ = (x, y, z); return GatewayExit.Nowhere }
+    fn gateways_allowed(self) -> bool { return false }
+    fn end_leads_within(self) -> bool { return false }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? { return none }
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+struct BatchTestWear {}
+
+impl StackSizes for BatchTestWear {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for BatchTestWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+@test
+fn sealed_batch_completes_ordinary_mobs_and_unwinds_early_yield() {
+    var blocks = Registry.new(Identifier { namespace: "minecraft", path: String("block") }, false)
+    let known_names = [
+        "air", "stone", "cave_air", "void_air", "water", "lava", "bedrock", "dirt", "grass_block",
+        "snow", "ice", "packed_ice", "blue_ice", "brittle_ice", "snow_block", "obsidian", "sand",
+        "gravel", "mycelium", "podzol", "farmland", "moss_block", "soul_sand", "magma_block",
+        "bubble_column", "spawner", "chest", "cobblestone", "mossy_cobblestone", "vine", "bamboo",
+        "sugar_cane", "cactus", "lily_pad", "kelp", "kelp_plant", "seagrass", "tall_seagrass",
+        "sea_pickle", "pointed_dripstone", "dripstone_block", "brown_mushroom", "red_mushroom",
+        "big_dripleaf", "big_dripleaf_stem", "sculk", "sculk_catalyst", "sculk_vein",
+        "moving_piston", "piston", "sticky_piston", "piston_head", "slime_block", "honey_block",
+        "dragon_egg", "soul_soil", "basalt", "redstone_wire", "nether_portal", "scaffolding",
+        "powder_snow", "tripwire", "tripwire_hook", "sponge", "wet_sponge", "sculk_shrieker",
+        "sculk_sensor", "calibrated_sculk_sensor",
+        "activator_rail", "carrots", "composter", "end_gateway", "end_portal", "furnace",
+        "ladder", "powered_rail", "soul_campfire", "sunflower",
+    ]
+    for name in known_names {
+        blocks.add(Identifier { namespace: "minecraft", path: String(name) }, none)
+    }
+    let want_blocks = first_states().len()
+    var pad_idx = known_names.len()
+    while pad_idx < want_blocks {
+        blocks.add(Identifier { namespace: "minecraft", path: "pad_{pad_idx}" }, none)
+        pad_idx += 1
+    }
+    var fluids = Registry.new(Identifier { namespace: "minecraft", path: String("fluid") }, false)
+    for name in ["empty", "flowing_water", "water", "flowing_lava", "lava"] {
+        fluids.add(Identifier { namespace: "minecraft", path: String(name) }, none)
+    }
+    let f = Facts.new(blocks, fluids, BlockStates.new([0i32; usize(STATE_COUNT)], [0i32; usize(STATE_COUNT)], 1))!
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    var world = BatchTestWorld { stone: stone }
+    let wear = BatchTestWear {}
+    let players = List<Follower>()
+
+    var list = Entities.new()
+    list.game_time = 777i64
+    // Distant owner-0 mob so width == 2 and owner 1 is sealed by plan_skips.
+    list.add_mob(Mob.made(lf, mf, PIG, 0u32, 1, 1, 2048.5, 1.0, 0.5))
+    // Five spatially separated ordinary mobs in sealed owner 1 (16 blocks apart > 8.0).
+    var sheep_a = Mob.made(lf, mf, SHEEP, 1u32, 2, 10, 0.5, 1.0, 0.5)
+    sheep_a.living.body.on_ground = true
+    sheep_a.living.attributes.set_base(lf.waypoint_transmit, 0.0)
+    _ = sheep_a.living.attributes.take_updated()
+    var cow_b = Mob.made(lf, mf, COW, 2u32, 3, 20, 16.5, 1.0, 0.5)
+    cow_b.living.body.on_ground = true
+    cow_b.living.attributes.set_base(lf.waypoint_transmit, 0.0)
+    _ = cow_b.living.attributes.take_updated()
+    var bat_c = Mob.made(lf, mf, BAT, 3u32, 4, 30, 32.5, 1.0, 0.5)
+    bat_c.living.body.on_ground = true
+    bat_c.living.attributes.set_base(lf.waypoint_transmit, 0.0)
+    _ = bat_c.living.attributes.take_updated()
+    // Force an early yield on mob 5 via horizontal velocity exceeding SEALED_BATCH_SAFE_XZ (1.5).
+    var pig_d = Mob.made(lf, mf, PIG, 0u32, 5, 40, 48.5, 1.0, 0.5)
+    pig_d.living.body.on_ground = true
+    pig_d.living.attributes.set_base(lf.waypoint_transmit, 0.0)
+    _ = pig_d.living.attributes.take_updated()
+    pig_d.living.body.vx = 5.0
+    var sheep_e = Mob.made(lf, mf, SHEEP, 1u32, 6, 50, 64.5, 1.0, 0.5)
+    sheep_e.living.body.on_ground = true
+    sheep_e.living.attributes.set_base(lf.waypoint_transmit, 0.0)
+    _ = sheep_e.living.attributes.take_updated()
+    sheep_e.game_time = 111i64
+    list.add_mob(sheep_a)
+    list.add_mob(cow_b)
+    list.add_mob(bat_c)
+    list.add_mob(pig_d)
+    list.add_mob(sheep_e)
+
+    var homes = Map<i32, usize>()
+    homes.insert(1, 0)
+    homes.insert(2, 1)
+    homes.insert(3, 1)
+    homes.insert(4, 1)
+    homes.insert(5, 1)
+    homes.insert(6, 1)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    list.plan_skips(world, players, some(lf.copy()), true)
+    assert(list.sealed_owner(1) and not list.sealed_owner(0), "owner 1 should be sealed")
+
+    var ctx = Entities.new()
+    ctx.level_random = some(TapedRandom.new(12345i64))
+    var batch = List<MobBatchItem>()
+    assert(list.lend_sealed_batch(1, mut ctx, mut batch, 8, u64.MAX, world, wear, false, false, players, true), "expected sealed batch lend")
+    assert(batch.len() == 5, "expected 5 mobs in batch, got {batch.len()}")
+    assert(list.stores[1].skipped.len() == 5 and list.skips == 5u64, "expected 5 skipped rows while lent")
+    for j in 0..batch.len() {
+        assert(batch[j].sample != none, "missing type_and_chunk sample for batch item {j}")
+    }
+    let mob5_cursor = batch[3].cursor_before
+    let mob5_off = list.offset[list.at[5]]
+    let mob6_off = list.offset[list.at[6]]
+
+    let (ran, has_yield) = ctx.run_batch_turn(mut batch, lf, f, m, t, mut world, wear, -64, false, players, true)
+    assert(ctx.stores[0].rows.is_empty(), "worker rows must be empty after run_batch_turn")
+    assert(ran >= 3 and ran < batch.len() and has_yield, "expected >= 2 clean completions and an early yield (ran={ran}, has_yield={has_yield})")
+    assert(batch[0].done_plain and batch[1].done_plain, "expected sheep and cow to complete cleanly")
+    assert(not batch[ran - 1].done_plain, "expected stopped item to yield")
+
+    list.publish_batch_turn(1, mut ctx, mut batch, ran, has_yield)
+    assert(list.stores[1].yielded != none, "expected yielded effect on owner 1")
+    assert(list.stores[1].yielded!.value.sample != none, "expected preserved turn sample on yielded mob")
+    assert(list.stores[1].cursor == batch[ran].cursor_before, "cursor should rewind to first unstarted mob")
+    if ran == 3 {
+        assert(list.stores[1].cursor == mob5_cursor, "cursor should rewind to unstarted mob 5")
+        assert(list.stores[1].skip_at[mob5_off] == 0usize, "mob 5 skip_at entry should be cleared")
+    }
+    assert(list.stores[1].skipped.len() == ran and list.skips == u64(ran), "expected unstarted skip accounting unwound, got {list.stores[1].skipped.len()} / {list.skips} (ran={ran})")
+    assert(list.stores[1].skip_at[mob6_off] == 0usize, "mob 6 skip_at entry should be cleared")
+    assert(list.mob(6).game_time == 111i64, "unstarted mob 6 must not be mutated by prepare_mob")
+
+    // Re-lending the first unstarted mob should record exactly one SkippedRow without double-counting.
+    _ = list.stores[1].yielded.take()
+    _ = list.lend_turn(1, mut ctx, lf, f, world, wear, players)
+    assert(list.stores[1].skipped.len() == ran + 1 and list.skips == u64(ran + 1), "expected {ran + 1} skipped rows after re-lending, got {list.stores[1].skipped.len()} / {list.skips}")
 }

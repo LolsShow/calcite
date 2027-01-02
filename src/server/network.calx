@@ -393,7 +393,7 @@ import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAV
 import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER, Told as MobTold}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{GEYSER_LIFT, GeyserLaunch, AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_mask, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{GEYSER_LIFT, GeyserLaunch, AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_mask, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, MobBatchItem, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of, tag_bits}
 import world.uuids.{uuid_of, uuid_tag, whole_uuid_of}
 import world.item_binding.{allowed as binding_allows, bound as soulbound}
@@ -6976,6 +6976,8 @@ fn lap(on: bool, at: mut Instant) -> u64 {
     return ns
 }
 
+const SEALED_WAVE_BATCH: usize = 16
+
 struct MobTurn {
     at: usize = 0
     list: Box<Entities> = Box(Entities())
@@ -6984,6 +6986,9 @@ struct MobTurn {
     sample: (i32, i32, i32)? = none
     elapsed: u64 = 0
     audit: WaveTiming? = none
+    batch: List<MobBatchItem> = List<MobBatchItem>()
+    batch_ran: usize = 0
+    batch_has_yield: bool = false
 }
 
 impl MobTurn {
@@ -6994,6 +6999,13 @@ impl MobTurn {
         if let at = start {
             self.elapsed += unsafe { Instant.now() }.nanos_since(at)
         }
+    }
+
+    fn run_batch(mut self, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, items: ItemCodecs, min_y: i32) {
+        let fast = self.blocks.value.fast_lava
+        let (ran, has_yield) = self.list.value.run_batch_turn(mut self.batch, lf, f, m, t, mut self.blocks.value, items, min_y, fast, self.players!.value, self.sample != none)
+        self.batch_ran = ran
+        self.batch_has_yield = has_yield
     }
 }
 
@@ -24170,6 +24182,7 @@ impl Network {
         if self.commands != none {
             let made = if let set = self.commands { set.tree.items.copy() } else { none }
             self.levels[d].shared_items = made
+            self.levels[d].mark_mob_view_static_dirty()
             return
         }
         if self.levels[d].shared_items != none {
@@ -24178,10 +24191,12 @@ impl Network {
         for other in 0..self.levels.len() {
             if let items = self.levels[other].shared_items.copy() {
                 self.levels[d].shared_items = some(items)
+                self.levels[d].mark_mob_view_static_dirty()
                 return
             }
         }
         self.levels[d].shared_items = self.server_items()
+        self.levels[d].mark_mob_view_static_dirty()
     }
 
     // Lends the levels item codecs of the registries as they're now, once a reload has let go of the
@@ -24190,6 +24205,7 @@ impl Network {
     fn lend_items_anew(mut self) {
         for d in 0..self.levels.len() {
             self.levels[d].shared_items = none
+            self.levels[d].mark_mob_view_static_dirty()
         }
         for d in 0..self.levels.len() {
             if self.levels[d].has_env() {
@@ -25666,6 +25682,7 @@ impl Network {
         for d in 0..self.levels.len() {
             self.levels[d].debug_views.ready()
             self.levels[d].debug_views.server_enabled = on.copy()
+            self.levels[d].mark_mob_view_static_dirty()
         }
     }
 
@@ -25695,6 +25712,7 @@ impl Network {
                 self.levels[d].debug_views.clear()
             }
         }
+        self.levels[d].mark_mob_view_static_dirty()
         if not any {
             return
         }
@@ -25749,6 +25767,9 @@ impl Network {
             for u in gone {
                 _ = self.levels[d].debug_views.entities[usize.wrap(sub)].remove(u)
             }
+            if not gone.is_empty() {
+                self.levels[d].mark_mob_view_static_dirty()
+            }
         }
         var ids = List<i32>()
         for (id, tr) in es.trackers {
@@ -25757,6 +25778,7 @@ impl Network {
             }
         }
         ids.sort()
+        var registered_debug = false
         for id in ids {
             let (most, least) = es.list.uuid_of(id) else continue
             let u = Uuid.new(most, least)
@@ -25766,6 +25788,7 @@ impl Network {
             let mbx = es.list.lend_mob_box(id) else continue
             self.levels[d].debug_views.register_entity(DEBUG_ENTITY_PATHS, u, id)
             self.levels[d].debug_views.register_entity(DEBUG_GOAL_SELECTORS, u, id)
+            registered_debug = true
             if let Entity.Mob(__mb1) = mbx.value {
                 let m = __mb1.value else panic("empty mob")
                 if m.brain_alive() {
@@ -25779,6 +25802,9 @@ impl Network {
                 }
             }
             es.list.give_back_mob_box(mbx)
+        }
+        if registered_debug {
+            self.levels[d].mark_mob_view_static_dirty()
         }
         self.put_entities(d, es)
     }
@@ -25809,6 +25835,7 @@ impl Network {
             }
         }
         self.levels[d].debug_views.subscribed[sync] = kept
+        self.levels[d].mark_mob_view_static_dirty()
         if not self.levels[d].debug_views.subscribed[sync].is_empty() and sync < POI_SYNC {
             self.debug_poll(d, sync)
         }
@@ -25947,6 +25974,7 @@ impl Network {
                 continue
             }
             self.levels[d].debug_views.chunks[sync][k] = ValueSource { last: value.copy() }
+            self.levels[d].mark_mob_view_static_dirty()
             let packet = encode_play(ClientboundDebugChunkValue { pos: k.pos(), update: DebugUpdate { subscription: sub, value: value } })
             self.debug_to_chunk(d, sync, k.pos(), packet)
         }
@@ -25961,6 +25989,7 @@ impl Network {
                 continue
             }
             self.levels[d].debug_views.blocks[sync][p] = ValueSource { last: value.copy() }
+            self.levels[d].mark_mob_view_static_dirty()
             let packet = encode_play(ClientboundDebugBlockValue { pos: p, update: DebugUpdate { subscription: sub, value: value } })
             self.debug_to_chunk(d, sync, p.chunk(), packet)
         }
@@ -25988,6 +26017,7 @@ impl Network {
                 continue
             }
             self.levels[d].debug_views.entities[sync][u] = EntitySource { id: id, last: value.copy(), path: path }
+            self.levels[d].mark_mob_view_static_dirty()
             let packet = encode_play(ClientboundDebugEntityValue { entity_id: id, update: DebugUpdate { subscription: sub, value: value } })
             self.debug_to_seers(d, sync, id, packet)
         }
@@ -26155,6 +26185,7 @@ impl Network {
             }
         }
         self.levels[d].debug_views.names_seen = names.seen()
+        self.levels[d].mark_mob_view_static_dirty()
         return names
     }
 
@@ -27917,6 +27948,7 @@ impl Network {
         // What the level's block ticks read of it this tick, random and scheduled (D338, D339).
         if not dim_inactive_empty {
             self.levels[d].place = self.tick_place(d)
+            self.levels[d].mark_mob_view_static_dirty()
             if d < self.entities.len() and self.levels[d].shared_env() != none and self.levels[d].carts_unpacked.is_empty() {
                 if let cx_eb_15247 = mut self.entities[d] {
                     if let es = mut cx_eb_15247.value {
@@ -27971,9 +28003,11 @@ impl Network {
                     }
                     if let found = bt_touchers {
                         self.levels[d].place.touchers = found
+                        self.levels[d].mark_mob_view_static_dirty()
                     }
                     if let found = bt_arrows {
                         self.levels[d].place.arrows = found
+                        self.levels[d].mark_mob_view_static_dirty()
                     }
                 }
                 // What hoppers reach of its entities, lent where a dispenser, dropper or crafter is to
@@ -29179,6 +29213,7 @@ impl Network {
                 if not replaced {
                     self.levels[d].place.cart_outputs.push(updated)
                 }
+                self.levels[d].mark_mob_view_static_dirty()
             }
         }
     }
@@ -33426,6 +33461,7 @@ impl Network {
         let gen = GenContext.new(self.world.dims[d].gen_min_y, self.world.dims[d].gen_depth, self.world.dims[d].sea_level, self.world.dims[d].min_y, self.world.dims[d].height)
         // Each biome's climate, which where it rains reads (D339).
         self.levels[d].climate = self.world.climate.copy()
+        self.levels[d].mark_mob_view_static_dirty()
         // What broken blocks drop with (CAL-153).
         self.levels[d].loot = self.loot_of()
         self.lend_loot(d)
@@ -36906,6 +36942,7 @@ impl Network {
         self.levels[d].place.blockers = blockers
         self.levels[d].place.wearers = wearers
         self.levels[d].place.shearables = shearables
+        self.levels[d].mark_mob_view_static_dirty()
     }
 
     // As `find_for_dispensers`, for the dispenser at x, y, z too, which lets go of something now.
@@ -36945,9 +36982,11 @@ impl Network {
         }
         if let found = touchers {
             self.levels[d].place.touchers = found
+            self.levels[d].mark_mob_view_static_dirty()
         }
         if let found = arrows {
             self.levels[d].place.arrows = found
+            self.levels[d].mark_mob_view_static_dirty()
         }
     }
 
@@ -36970,6 +37009,7 @@ impl Network {
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
             self.levels[d].place.cart_outputs = outputs
+            self.levels[d].mark_mob_view_static_dirty()
             if not turn {
                 list.place_dirty = false
             }
@@ -36977,6 +37017,7 @@ impl Network {
             let (cats, carts) = list.place_snapshot_plain()
             self.levels[d].place.sitting_cats = cats
             self.levels[d].place.carts = carts
+            self.levels[d].mark_mob_view_static_dirty()
             if not turn and not list.has_place_entities() {
                 list.place_dirty = false
             }
@@ -37012,6 +37053,7 @@ impl Network {
                 self.levels[d].place.sitting_cats = cats
                 self.levels[d].place.carts = carts
                 self.levels[d].place.cart_outputs = outputs
+                self.levels[d].mark_mob_view_static_dirty()
                 clear = true
             }
         } else {
@@ -37024,6 +37066,7 @@ impl Network {
             if let (cats, carts) = snap {
                 self.levels[d].place.sitting_cats = cats
                 self.levels[d].place.carts = carts
+                self.levels[d].mark_mob_view_static_dirty()
             }
         }
         if clear {
@@ -45545,7 +45588,7 @@ impl Network {
             let (version, rules) = if let driver = self.driver.value {
                 (driver.host.protected_as(world), driver.host.loot_rules.copy())
             } else { (0u64, none) }
-            self.levels[d].loot_rules = rules
+            self.levels[d].set_loot_rules(rules)
             // Lists a server hasn't numbered yet hold nothing, so they're tried again.
             let stale = self.levels[d].protected_as != version or self.levels[d].guards_unnumbered()
             if not stale and not (caught_up and self.levels[d].changes.on) { continue }
@@ -50453,8 +50496,11 @@ impl Network {
             if d >= self.world.dims.len() { break }
             let monsters = self.enemies_in(d)
             let difficulty = self.difficulty_in(d).id()
-            self.levels[d].place.monsters = monsters
-            self.levels[d].place.difficulty = difficulty
+            if self.levels[d].place.monsters != monsters or self.levels[d].place.difficulty != difficulty {
+                self.levels[d].place.monsters = monsters
+                self.levels[d].place.difficulty = difficulty
+                self.levels[d].mark_mob_view_static_dirty()
+            }
         }
     }
 
@@ -52625,8 +52671,16 @@ impl Network {
         self.tick_time_subscribers.retain(|s| s != slot)
         // A transfer can change the player's dimension before revocation.
         for level in mut self.levels {
+            var changed = false
             for subscribers in mut level.debug_views.subscribed {
+                let prev = subscribers.len()
                 subscribers.retain(|u| u != id)
+                if subscribers.len() != prev {
+                    changed = true
+                }
+            }
+            if changed {
+                level.mark_mob_view_static_dirty()
             }
         }
     }
@@ -68880,12 +68934,38 @@ impl Network {
                 let listen_rev_before = self.levels[d].listening_rev
                 let block_before = self.has_global_head_block(d)
                 let renav_before = views.renav_sent
-                self.run_mob_turns(d, before, ready, f, mut views)
+                self.run_mob_turns(d, before, ready, f, taping, physics, paths, mut views)
                 var any_dirty = false
                 for k in ready {
-                    if self.run_owner_as(WORK_AFTER, d, before, k, true, views.players_of(k)) {
-                        views.clear_players()
-                        any_dirty = true
+                    var ran_batch = false
+                    var batch_yield = false
+                    if k < views.owners.len() {
+                        if let taken = views.owners[k].take() {
+                            var turn = taken
+                            if turn.batch_ran > 0 {
+                                ran_batch = true
+                                batch_yield = turn.batch_has_yield
+                                if self.profiler.active {
+                                    for j in 0..turn.batch_ran {
+                                        if turn.batch[j].done_plain {
+                                            if let (kind, cx, cz) = turn.batch[j].sample {
+                                                self.profiler.record_actor(false, d, kind, cx, cz, turn.batch[j].elapsed)
+                                            }
+                                        }
+                                    }
+                                }
+                                turn.batch.clear()
+                                turn.batch_ran = 0
+                                turn.batch_has_yield = false
+                            }
+                            views.owners[k] = some(turn)
+                        }
+                    }
+                    if not ran_batch or batch_yield {
+                        if self.run_owner_as(WORK_AFTER, d, before, k, true, views.players_of(k)) {
+                            views.clear_players()
+                            any_dirty = true
+                        }
                     }
                 }
                 if any_dirty or views.renav_sent != renav_before or self.tick_global_changed(d, edits_before, sent_before, listen_rev_before, block_before) {
@@ -69156,7 +69236,7 @@ impl Network {
         return dirty
     }
 
-    fn run_mob_turns(mut self, d: usize, before: u64, ready: List<usize>, f: Facts, views: mut MobViews) {
+    fn run_mob_turns(mut self, d: usize, before: u64, ready: List<usize>, f: Facts, taping: bool, physics: bool, paths: bool, views: mut MobViews) {
         let cur_sent = self.levels[d].sent.total()
         if self.levels[d].sent.first() < cur_sent and cur_sent != views.renav_sent {
             self.renavigate(d)
@@ -69168,6 +69248,7 @@ impl Network {
         let terrain = self.levels[d].mob_terrain(views.terrain.take())
         self.note_marks(d, 0)
         let min_y = self.world.dims[d].min_y
+        let allow_batch = not taping and not self.fresh_player_lists and self.held_grants.is_empty() and self.hit_orders.is_empty() and not self.has_effect_writes() and self.levels[d].listening.is_empty() and not self.levels[d].has_events() and self.levels[d].queue.is_empty() and self.levels[d].entity_hearings.is_empty()
         var base = self.levels[d].lend_random()
         var es_bx = self.take_entities_box(d)
         var regions_opt: Box<EntityRegions>? = none
@@ -69188,23 +69269,34 @@ impl Network {
                     regions.value.mob_views += 1
                 }
                 var turn = cached ?? MobTurn { blocks: Box(Level.new(0, 0)) }
+                turn.batch.clear()
+                turn.batch_ran = 0
+                turn.batch_has_yield = false
                 turn.players = if let kept = views.players_of(k) {
                     some(kept)
                 } else {
                     some(Shared(regions.value.followers(k, now, mut es.list)))
                 }
                 self.levels[d].mob_view(mut turn.blocks, terrain)
-                es.list.begin_owner(k)
-                let id = es.list.next_up(before)!
-                es.list.end_owner()
                 let start = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-                if self.profiler.active {
-                    turn.sample = es.list.type_and_chunk(id)
+                let batched = allow_batch and es.list.lend_sealed_batch(k, mut turn.list.value, mut turn.batch, SEALED_WAVE_BATCH, before, self.levels[d], self.items!, physics, paths, turn.players!.value, self.profiler.active)
+                var site_id: i32 = 0
+                if batched {
+                    site_id = turn.batch[0].id
+                    turn.sample = if self.profiler.active { turn.batch[0].sample } else { none }
+                } else {
+                    es.list.begin_owner(k)
+                    let id = es.list.next_up(before)!
+                    es.list.end_owner()
+                    site_id = id
+                    if self.profiler.active {
+                        turn.sample = es.list.type_and_chunk(id)
+                    }
+                    turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players!.value)
                 }
-                turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players!.value)
                 var stream = regions.value.lend_random(k, base)
                 if stream.taping() {
-                    stream.site = "entities:{id}"
+                    stream.site = "entities:{site_id}"
                 }
                 turn.list.value.level_random = some(stream)
                 if self.profiler.active {
@@ -69233,7 +69325,11 @@ impl Network {
             parallel for turn in mut turns {
                 let start = if audit { some(unsafe { Instant.now() }) } else { none }
                 let cpu = if audit { some(unsafe { ThreadClock.now() }) } else { none }
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+                if not turn.batch.is_empty() {
+                    turn.run_batch(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+                } else {
+                    turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+                }
                 if let at = start {
                     let end = unsafe { Instant.now() }
                     turn.audit = some(WaveTiming { start: at.nanos_since(wave_ready!), end: end.nanos_since(wave_ready!), cpu: unsafe { ThreadClock.now() }.nanos_since(cpu!) })
@@ -69243,7 +69339,11 @@ impl Network {
             for turn in mut turns {
                 let start = if audit { some(unsafe { Instant.now() }) } else { none }
                 let cpu = if audit { some(unsafe { ThreadClock.now() }) } else { none }
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+                if not turn.batch.is_empty() {
+                    turn.run_batch(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+                } else {
+                    turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+                }
                 if let at = start {
                     let end = unsafe { Instant.now() }
                     turn.audit = some(WaveTiming { start: at.nanos_since(wave_ready!), end: end.nanos_since(wave_ready!), cpu: unsafe { ThreadClock.now() }.nanos_since(cpu!) })
@@ -69278,7 +69378,18 @@ impl Network {
                 var used = turn.list.value.level_random.take()!
                 base.collect_lines(mut used)
                 regions.value.return_random(k, used)
-                es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
+                if turn.batch_ran > 0 or not turn.batch.is_empty() {
+                    if self.profiler.active and turn.batch_ran > 0 and turn.elapsed > 0 {
+                        let share = turn.elapsed / u64(turn.batch_ran)
+                        let rem = turn.elapsed - share * u64(turn.batch_ran)
+                        for j in 0..turn.batch_ran {
+                            turn.batch[j].elapsed += share + (if j == 0 { rem } else { 0u64 })
+                        }
+                    }
+                    es.list.publish_batch_turn(k, mut turn.list.value, mut turn.batch, turn.batch_ran, turn.batch_has_yield)
+                } else {
+                    es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
+                }
                 views.set_owner_players(k, turn.players)
                 turn.players = none
                 views.owners[k] = some(turn)
@@ -98072,6 +98183,7 @@ impl Network {
             if tr.seen_by.is_empty() {
                 let (most, least) = b.uuid
                 self.levels[con.player.dim].debug_views.drop_entity(Uuid.new(most, least))
+                self.levels[con.player.dim].mark_mob_view_static_dirty()
             }
             // A wither's bar taken from them first, `stopSeenByPlayer` (CAL-401).
             if let bar = b.bar {
@@ -107949,6 +108061,7 @@ impl Network {
         } else {
             self.levels[d].place.unspectating_sorted = false
         }
+        self.levels[d].mark_mob_view_static_dirty()
     }
 
     // `spawnFire` of the lightning bolt `id` in the level `d`, `more` fires about it (CAL-326):
@@ -150788,6 +150901,7 @@ impl Network {
                     var loan = held
                     loan.world = some(w)
                     self.levels[d].loot_loan = some(loan)
+                    self.levels[d].mark_mob_view_static_dirty()
                 }
                 return
             }
@@ -150810,6 +150924,7 @@ impl Network {
         }
         loan.environment = some(self.lent_environment(d))
         self.levels[d].loot_loan = some(loan)
+        self.levels[d].mark_mob_view_static_dirty()
     }
 
     // The level `d`'s environment as its own rolls read an attribute no table names, a stack's
@@ -150891,6 +151006,7 @@ impl Network {
                     loan.environment = some(e)
                 }
                 self.levels[d].loot_loan = some(loan)
+                self.levels[d].mark_mob_view_static_dirty()
             }
         }
     }
@@ -151176,6 +151292,7 @@ impl Network {
         var loan = self.levels[d].loot_loan.take() ?? LootLoan()
         loan.entities.push(lent)
         self.levels[d].loot_loan = some(loan)
+        self.levels[d].mark_mob_view_static_dirty()
     }
 
     // The entity a `lend_` last lent the level `d` taken back (CAL-678).
@@ -151184,6 +151301,7 @@ impl Network {
         var kept = loan
         _ = kept.entities.pop()
         self.levels[d].loot_loan = some(kept)
+        self.levels[d].mark_mob_view_static_dirty()
     }
 
     // `loot kill`'s table and params, `dropKillLoot` (CAL-165): the one entity given, a living
@@ -154069,10 +154187,20 @@ impl Network {
             }
         } else if name == "fire_spread_radius_around_player" {
             self.world.fire_spread_radius = v
-            for d in 0..self.levels.len() { self.levels[d].place.fire_radius = v }
+            for d in 0..self.levels.len() {
+                if self.levels[d].place.fire_radius != v {
+                    self.levels[d].place.fire_radius = v
+                    self.levels[d].mark_mob_view_static_dirty()
+                }
+            }
         } else if name == "max_snow_accumulation_height" {
             self.world.max_snow = v
-            for d in 0..self.levels.len() { self.levels[d].place.max_snow = v }
+            for d in 0..self.levels.len() {
+                if self.levels[d].place.max_snow != v {
+                    self.levels[d].place.max_snow = v
+                    self.levels[d].mark_mob_view_static_dirty()
+                }
+            }
         } else if name == "natural_health_regeneration" {
             self.world.natural_regeneration = on
         } else if name == "max_entity_cramming" {

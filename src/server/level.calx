@@ -5856,6 +5856,13 @@ pub struct Level {
     // Monotonic revision bumped whenever `gateway_cooldowns`, `motions`, `container_openers`, or
     // `block_entity_made` is modified so `mob_view` skips copying them on unchanged waves.
     mob_view_meta_rev: u64 = 0
+    // Monotonic revisions for `guards`, `loot_rules`, and static view metadata so `mob_view`
+    // avoids redundant copies and `refresh_causing()` calls on unchanged waves / terrain edits.
+    guards_rev: u64 = 0
+    mob_view_guards_rev: u64 = 0
+    loot_rules_rev: u64 = 0
+    mob_view_loot_rules_rev: u64 = 0
+    mob_view_static_rev: u64 = 0
     // What each mob spawner holds that it doesn't save, by place, as `BaseSpawner` holds it
     // (CAL-1270): the entry of its `SpawnPotentials` its next spawn is, as it's one object with
     // the entry it was drawn from, or the one it was loaded alone with; and its delay and counts
@@ -8232,8 +8239,14 @@ impl Level {
             if let _ = v.value.rule_calls { panic("a worker's view of a level has a block_rules caller") }
         }
         v.value.strict_rules = self.strict_rules
-        v.value.set_guards(self.guards.copy())
-        v.value.loot_rules = self.loot_rules.copy()
+        if v.value.mob_view_guards_rev != self.guards_rev {
+            v.value.set_guards(self.guards.copy())
+            v.value.mob_view_guards_rev = self.guards_rev
+        }
+        if v.value.mob_view_loot_rules_rev != self.loot_rules_rev {
+            v.value.loot_rules = self.loot_rules.copy()
+            v.value.mob_view_loot_rules_rev = self.loot_rules_rev
+        }
         // A command between waves can move the border without editing terrain.
         v.value.place.border_min_x = self.place.border_min_x
         v.value.place.border_min_z = self.place.border_min_z
@@ -8246,24 +8259,32 @@ impl Level {
         v.value.makes_terrain = self.makes_terrain
         v.value.has_sky = self.has_sky
         v.value.sea = self.sea
-        if let old = v.value.terrain {
-            if old.value.revision == terrain.value.revision and v.value.weather_config_revision == self.weather_config_revision {
-                return
-            }
+        let terrain_stale = match v.value.terrain {
+            some(old) => old.value.revision != terrain.value.revision,
+            none => true,
         }
-        v.value.columns.invalidate_rtick()
-        v.value.terrain = some(terrain.copy())
-        v.value.weather_config_revision = self.weather_config_revision
-        v.value.min_section = self.min_section
-        v.value.sections = self.sections
-        v.value.env = self.env.copy()
-        v.value.void_air_state = self.void_air_state
-        v.value.loot = self.loot.copy()
-        v.value.loot_loan = self.loot_loan.copy()
-        v.value.shared_items = self.shared_items.copy()
-        v.value.climate = self.climate.copy()
-        v.value.place = self.place.copy()
-        v.value.debug_views = self.debug_views.copy()
+        let static_stale = v.value.terrain == none or v.value.weather_config_revision != self.weather_config_revision or v.value.mob_view_static_rev != self.mob_view_static_rev
+        if not terrain_stale and not static_stale {
+            return
+        }
+        if terrain_stale {
+            v.value.columns.invalidate_rtick()
+            v.value.terrain = some(terrain.copy())
+        }
+        if static_stale {
+            v.value.weather_config_revision = self.weather_config_revision
+            v.value.mob_view_static_rev = self.mob_view_static_rev
+            v.value.min_section = self.min_section
+            v.value.sections = self.sections
+            v.value.env = self.env.copy()
+            v.value.void_air_state = self.void_air_state
+            v.value.loot = self.loot.copy()
+            v.value.loot_loan = self.loot_loan.copy()
+            v.value.shared_items = self.shared_items.copy()
+            v.value.climate = self.climate.copy()
+            v.value.place = self.place.copy()
+            v.value.debug_views = self.debug_views.copy()
+        }
     }
 
     pub fn accept_mob_reads(self, view: Level) {
@@ -8316,7 +8337,39 @@ impl Level {
     /// Puts `guards` in place of the level's own, none for none.
     pub fn set_guards(mut self, guards: own Shared<Guards>?) {
         self.guards = guards
+        self.guards_rev += 1
         self.refresh_causing()
+    }
+
+    /// Puts `rules` in place of the level's own reserved-loot rules, none for none.
+    pub fn set_loot_rules(mut self, rules: own Shared<List<(String, String, String)>>?) {
+        var same = false
+        if let old = self.loot_rules {
+            if let next = rules {
+                if old.value.len() == next.value.len() {
+                    same = true
+                    for i in 0..old.value.len() {
+                        if old.value[i].0 != next.value[i].0 or old.value[i].1 != next.value[i].1 or old.value[i].2 != next.value[i].2 {
+                            same = false
+                            break
+                        }
+                    }
+                }
+            }
+        } else if rules == none {
+            same = true
+        }
+        if same {
+            return
+        }
+        self.loot_rules = rules
+        self.loot_rules_rev += 1
+    }
+
+    /// Marks static `mob_view` metadata (`loot`, `loot_loan`, `shared_items`, `climate`, `place`,
+    /// `debug_views`) as dirty so worker views refresh it on their next wave.
+    pub fn mark_mob_view_static_dirty(mut self) {
+        self.mob_view_static_rev += 1
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
@@ -21457,6 +21510,7 @@ impl Level {
         self.simple_drop_ok.clear()
         self.simple_drop_epoch = -1
         self.loot = fresh
+        self.mob_view_static_rev += 1
     }
 
     // Between starting and finishing a craft only this saved integer
@@ -26585,6 +26639,7 @@ impl Level {
                 self.debug_views.register_hive(pos)
             }
         }
+        self.mark_mob_view_static_dirty()
     }
 
     // Whether the block entity at x, y, z is `block`'s own, by the types `near` has, and read only where
@@ -31500,6 +31555,7 @@ impl Level {
         self.drop_tickers(k)
         // Its debug views' sources, `ServerLevel.unload`'s `dropChunk` (CAL-505).
         self.debug_views.drop_chunk(unpacked(k))
+        self.mark_mob_view_static_dirty()
         self.reading.unlit.remove(k)
         if self.opened {
             self.tell_full(k, false)
@@ -43005,11 +43061,16 @@ impl BlockLevel for Level {
         let loot = found else return
         let slots = vehicle_loot(f, mut self, loot.table.value.copy(), loot.seed, loot.at, loot.size, LootParams { origin: some(loot.at) }, CONTAINER_STACK_DEPTH + loot.passenger_depth) else fail loot_too_deep()
         let n = slots_signal(f, slots)
+        var cart_dirty = false
         for i in 0..self.place.cart_outputs.len() {
             if self.place.cart_outputs[i].id == id {
                 self.place.cart_outputs[i].n = n
                 self.place.cart_outputs[i].loot = none
+                cart_dirty = true
             }
+        }
+        if cart_dirty {
+            self.mark_mob_view_static_dirty()
         }
         if let (at, carts) = self.cart_output_on.take() {
             var kept = carts
@@ -44542,10 +44603,15 @@ impl BlockLevel for Level {
     }
 
     fn add_chest(mut self, id: i32) {
+        var changed = false
         for k in 0..self.place.shearables.len() {
             if self.place.shearables[k].id == id {
                 self.place.shearables[k].chestable = false
+                changed = true
             }
+        }
+        if changed {
+            self.mark_mob_view_static_dirty()
         }
         self.dropped.push(Dropped.Chest(id))
         self.dropped_heard.push(self.events.len())
@@ -44557,30 +44623,45 @@ impl BlockLevel for Level {
 
     fn add_swallow(mut self, id: i32, stack: own Tag) {
         let held = held_name(some(stack.copy()))
+        var changed = false
         for k in 0..self.place.shearables.len() {
             if self.place.shearables[k].id == id {
                 self.place.shearables[k].holds = held.copy()
+                changed = true
             }
+        }
+        if changed {
+            self.mark_mob_view_static_dirty()
         }
         self.dropped.push(Dropped.Swallow(id, stack))
         self.dropped_heard.push(self.events.len())
     }
 
     fn add_prime(mut self, id: i32) {
+        var changed = false
         for k in 0..self.place.shearables.len() {
             if self.place.shearables[k].id == id {
                 self.place.shearables[k].lights = false
+                changed = true
             }
+        }
+        if changed {
+            self.mark_mob_view_static_dirty()
         }
         self.dropped.push(Dropped.Prime(id))
         self.dropped_heard.push(self.events.len())
     }
 
     fn add_cut(mut self, id: i32) {
+        var changed = false
         for k in 0..self.place.shearables.len() {
             if self.place.shearables[k].id == id {
                 self.place.shearables[k].leashes = false
+                changed = true
             }
+        }
+        if changed {
+            self.mark_mob_view_static_dirty()
         }
         self.dropped.push(Dropped.Cut(id))
         self.dropped_heard.push(self.events.len())
@@ -44594,10 +44675,15 @@ impl BlockLevel for Level {
     }
 
     fn add_equip(mut self, id: i32, slot: usize, stack: own Tag) {
+        var changed = false
         for k in 0..self.place.wearers.len() {
             if self.place.wearers[k].id == id and slot < self.place.wearers[k].open.len() {
                 self.place.wearers[k].open[slot] = false
+                changed = true
             }
+        }
+        if changed {
+            self.mark_mob_view_static_dirty()
         }
         self.dropped.push(Dropped.Equip(id, slot, stack))
         self.dropped_heard.push(self.events.len())
@@ -45565,8 +45651,9 @@ impl Level {
     /// so projectiles ticking later in the same tick see `removed == true` (CAL-1479).
     pub fn mark_source_removed(mut self, uuid: (i64, i64)) {
         for i in 0..self.place.sources.len() {
-            if self.place.sources[i].uuid == some(uuid) {
+            if self.place.sources[i].uuid == some(uuid) and not self.place.sources[i].removed {
                 self.place.sources[i].removed = true
+                self.mark_mob_view_static_dirty()
             }
         }
     }
